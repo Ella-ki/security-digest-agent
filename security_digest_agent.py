@@ -19,9 +19,15 @@ from deep_translator import GoogleTranslator
 from deep_translator.exceptions import TooManyRequests
 
 # ── 설정 ──────────────────────────────────────────────────────────────────────
+KST = timezone(timedelta(hours=9))
+
+# lang: 제목 언어 — "ko"면 번역 생략
+# naive_tz: 피드 날짜에 시간대가 없을 때 적용할 시간대 (feedparser는 시간대 없는 날짜를 UTC로 간주함)
 FEEDS = {
-    "Snyk Blog":       "https://snyk.io/blog/feed/",
-    "The Hacker News": "https://feeds.feedburner.com/TheHackersNews",
+    "Snyk Blog":       {"url": "https://snyk.io/blog/feed/", "lang": "en"},
+    "The Hacker News": {"url": "https://feeds.feedburner.com/TheHackersNews", "lang": "en"},
+    "보안뉴스":         {"url": "https://www.boannews.com/rss/allArticle.xml", "lang": "ko", "naive_tz": KST},
+    "데일리시큐":       {"url": "https://www.dailysecu.com/rss/allArticle.xml", "lang": "ko", "naive_tz": KST},
 }
 
 LOOKBACK_HOURS = 6
@@ -50,38 +56,44 @@ SEVERITY_RULES = [
         "supply chain attack", "malicious package", "malicious npm",
         "malicious pypi", "backdoor", "actively exploited",
         "authentication bypass", "unauthenticated rce",
+        "원격 코드 실행", "원격코드실행", "제로데이", "공급망 공격", "악성 패키지",
+        "백도어", "인증 우회", "실제 악용", "악용 중",
     ]),
     ("HIGH", [
         "cve-", "data breach", "privilege escalation", "credential theft",
         "infostealer", "ransomware", "critical vulnerability",
         "arbitrary code", "sql injection", "xss", "ssrf",
         "typosquatting", "phishing campaign", "apt ",
+        "개인정보 유출", "정보 유출", "데이터 유출", "권한 상승", "랜섬웨어",
+        "인포스틸러", "계정 탈취", "치명적 취약점", "sql 인젝션", "타이포스쿼팅",
     ]),
     ("MEDIUM", [
         "vulnerability", "exploit", "patch", "security advisory",
         "disclosure", "poc", "proof of concept", "misconfiguration",
         "exposed", "leaked", "bypass",
+        "취약점", "익스플로잇", "패치", "보안 업데이트", "개념증명", "노출", "우회",
     ]),
     ("LOW", [
         "security", "hardening", "best practice", "compliance",
         "audit", "pentest", "ctf", "bounty",
+        "보안", "모의해킹", "버그바운티", "컴플라이언스",
     ]),
 ]
 
 TAG_RULES = {
     "npm":          ["npm", "node.js", "nodejs", "package.json"],
     "pypi":         ["pypi", "pip ", "python package"],
-    "supply-chain": ["supply chain", "typosquatting", "malicious package", "dependency"],
+    "supply-chain": ["supply chain", "typosquatting", "malicious package", "dependency", "공급망"],
     "cve":          ["cve-"],
-    "rce":          ["remote code execution", "rce"],
-    "ransomware":   ["ransomware"],
-    "phishing":     ["phishing"],
-    "apt":          ["apt ", "nation-state", "threat actor"],
-    "browser":      ["chrome", "firefox", "browser extension"],
-    "cloud":        ["aws", "azure", "gcp", "cloud"],
-    "linux":        ["linux", "ubuntu", "debian"],
-    "windows":      ["windows", "microsoft"],
-    "mobile":       ["android", "ios", "mobile"],
+    "rce":          ["remote code execution", "rce", "원격 코드 실행", "원격코드실행"],
+    "ransomware":   ["ransomware", "랜섬웨어"],
+    "phishing":     ["phishing", "피싱"],
+    "apt":          ["apt ", "nation-state", "threat actor", "해킹 조직", "해킹조직", "국가 배후"],
+    "browser":      ["chrome", "firefox", "browser extension", "크롬", "브라우저"],
+    "cloud":        ["aws", "azure", "gcp", "cloud", "클라우드"],
+    "linux":        ["linux", "ubuntu", "debian", "리눅스"],
+    "windows":      ["windows", "microsoft", "윈도우", "마이크로소프트"],
+    "mobile":       ["android", "ios", "mobile", "안드로이드", "모바일"],
 }
 
 SEVERITY_EMOJI = {
@@ -116,11 +128,13 @@ def chunked(items: list, size: int) -> list[list]:
     return [items[start:start + size] for start in range(0, len(items), size)]
 
 
-def parse_published(entry) -> datetime | None:
-    t = entry.get("published_parsed") or entry.get("updated_parsed")
-    if not t:
+def parse_published(entry, naive_tz: timezone = timezone.utc) -> datetime | None:
+    """피드 항목의 발행 시각을 UTC datetime으로 반환.
+    naive_tz: 시간대 없이 날짜를 내보내는 피드용 — feedparser가 UTC로 읽은 값을 이 시간대로 재해석한다."""
+    parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not parsed_time:
         return None
-    return datetime(*t[:6], tzinfo=timezone.utc)
+    return datetime(*parsed_time[:6], tzinfo=naive_tz).astimezone(timezone.utc)
 
 
 # ── 분류 ──────────────────────────────────────────────────────────────────────
@@ -160,9 +174,12 @@ def translate_with_google(titles: list[str]) -> list[str]:
 
 
 def translate_titles(items: list[dict]) -> list[dict]:
-    """제목 일괄 번역 (실패 시 원문 유지)"""
-    translated = translate_with_google([item["title"] for item in items])
-    for item, title_ko in zip(items, translated):
+    """영문 제목 일괄 번역 (실패 시 원문 유지). lang이 "ko"인 항목은 번역하지 않는다."""
+    targets = [item for item in items if item.get("lang", "en") != "ko"]
+    if not targets:
+        return items
+    translated = translate_with_google([item["title"] for item in targets])
+    for item, title_ko in zip(targets, translated):
         item["title_ko"] = title_ko
     return items
 
@@ -173,8 +190,9 @@ def fetch_new_items(seen: set) -> list[dict]:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
     new_items = []
 
-    for source, url in FEEDS.items():
-        feed = feedparser.parse(url)
+    for source, config in FEEDS.items():
+        feed = feedparser.parse(config["url"])
+        naive_tz = config.get("naive_tz", timezone.utc)
         print(f"[{source}] {len(feed.entries)}개 수신")
         count = 0
 
@@ -186,7 +204,7 @@ def fetch_new_items(seen: set) -> list[dict]:
             if uid in seen:
                 continue
 
-            published = parse_published(entry)
+            published = parse_published(entry, naive_tz)
             if published is not None and published < cutoff:
                 continue
 
@@ -197,6 +215,7 @@ def fetch_new_items(seen: set) -> list[dict]:
             new_items.append({
                 "uid":       uid,
                 "source":    source,
+                "lang":      config["lang"],
                 "title":     title,
                 "title_ko":  "",  # 번역 후 채워짐
                 "link":      entry.get("link", ""),
